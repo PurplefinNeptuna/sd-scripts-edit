@@ -212,6 +212,11 @@ class ImageInfo:
         self.alpha_mask: Optional[torch.Tensor] = None  # alpha mask can be flipped in runtime
         self.resize_interpolation: Optional[str] = None
 
+        # conditioning
+        self.cond_latents: Optional[torch.Tensor] = None
+        self.cond_latents_flipped: Optional[torch.Tensor] = None
+        self.cond_latents_npz: Optional[str] = None
+
 
 class BucketManager:
     def __init__(self, no_upscale, max_reso, min_size, max_size, reso_steps) -> None:
@@ -1172,7 +1177,7 @@ class BaseDataset(torch.utils.data.Dataset):
         try:
             # iterate images
             logger.info("caching latents...")
-            for i, info in enumerate(tqdm(image_infos)):
+            for i, info in enumerate(tqdm(image_infos, desc="caching latents", disable=not accelerator.is_main_process)):
                 subset = self.image_to_subset[info.image_key]
 
                 if info.latents_npz is not None:  # fine tuning dataset
@@ -1319,7 +1324,7 @@ class BaseDataset(torch.utils.data.Dataset):
         process_index = accelerator.process_index
 
         logger.info("checking cache validity...")
-        for i, info in enumerate(tqdm(image_infos)):
+        for i, info in enumerate(tqdm(image_infos, desc="checking cache validity", disable=not accelerator.is_main_process)):
             # check disk cache exists and size of text encoder outputs
             if caching_strategy.cache_to_disk:
                 te_out_npz = caching_strategy.get_outputs_npz_path(info.absolute_path)
@@ -1350,7 +1355,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         # iterate batches
         logger.info("caching Text Encoder outputs...")
-        for batch in tqdm(batches, smoothing=1, total=len(batches)):
+        for batch in tqdm(batches, desc="caching Text Encoder outputs", smoothing=1, total=len(batches), disable=not accelerator.is_main_process):
             # cache_batch_latents(vae, cache_to_disk, batch, subset.flip_aug, subset.alpha_mask, subset.random_crop)
             caching_strategy.cache_batch_outputs(tokenize_strategy, models, text_encoding_strategy, batch)
 
@@ -2535,6 +2540,14 @@ class ControlNetDataset(BaseDataset):
             info.cond_img_path = ctrl_img_path
             cond_imgs_with_pair.add(os.path.splitext(ctrl_img_path)[0])  # remove extension because Windows is case insensitive
 
+            # Set cond_latents_npz if caching strategy is available
+            caching_strategy = LatentsCachingStrategy.get_strategy()
+            if caching_strategy is not None and caching_strategy.cache_to_disk:
+                # We need to know the image size. If it's not already set, we might need a dummy or wait.
+                # But info.image_size usually comes from the image file via DreamBoothDataset.
+                if info.image_size is not None:
+                     info.cond_latents_npz = caching_strategy.get_latents_npz_path(info.cond_img_path, info.image_size)
+
         extra_imgs = []
         for subset in subsets:
             conditioning_img_paths = glob_images(subset.conditioning_data_dir, "*")
@@ -2558,13 +2571,149 @@ class ControlNetDataset(BaseDataset):
         self.buckets_indices = self.dreambooth_dataset_delegate.buckets_indices
 
     def cache_latents(self, vae, vae_batch_size=1, cache_to_disk=False, is_main_process=True):
-        return self.dreambooth_dataset_delegate.cache_latents(vae, vae_batch_size, cache_to_disk, is_main_process)
+        self.dreambooth_dataset_delegate.cache_latents(vae, vae_batch_size, cache_to_disk, is_main_process)
+
+        # cache conditioning images
+        if is_main_process:
+            logger.info("caching conditioning latents.")
+        
+        image_infos = [info for info in self.dreambooth_dataset_delegate.image_data.values() if info.cond_img_path is not None]
+        if len(image_infos) == 0:
+            return
+
+        # use the same logic as DreamBoothDataset.cache_latents but for conditioning images
+        # we need to temporarily swap absolute_path with cond_img_path to reuse cache_batch_latents
+        # or just implement a specific version. Let's do it specifically to be safe.
+        
+        batches = []
+        batch = []
+        for info in image_infos:
+            # check disk cache
+            if cache_to_disk:
+                # use same extension as target latents
+                suffix = os.path.splitext(info.latents_npz)[1] if info.latents_npz else ".npz"
+                info.cond_latents_npz = os.path.splitext(info.cond_img_path)[0] + suffix
+                if not is_main_process:
+                    continue
+                
+                if is_disk_cached_latents_is_expected(info.bucket_reso, info.cond_latents_npz, self.dreambooth_dataset_delegate.subsets[0].flip_aug, False):
+                    continue
+            
+            batch.append(info)
+            if len(batch) >= vae_batch_size:
+                batches.append(batch)
+                batch = []
+        if len(batch) > 0:
+            batches.append(batch)
+        
+        if cache_to_disk and not is_main_process:
+            return
+        
+        for batch in tqdm(batches, desc="caching conditioning latents", disable=not is_main_process):
+            # we need to load cond_img instead of absolute_path
+            # temporarily swap
+            orig_paths = [info.absolute_path for info in batch]
+            for info in batch:
+                info.absolute_path = info.cond_img_path
+            
+            # NOTE: we don't use alpha mask for conditioning latents in this context (it's for masked loss usually, but here user wants reference latents)
+            # Actually, if it IS for masked loss, it should be pixels. But the user said they want it for "image editing" and "latent condition".
+            # So we encode it as a normal image.
+            
+            # We also need to temporarily swap latents_npz to cond_latents_npz so cache_batch_latents saves to the right place
+            orig_npz_paths = [info.latents_npz for info in batch]
+            orig_latents = [info.latents for info in batch]
+            orig_latents_flipped = [info.latents_flipped for info in batch]
+
+            for info in batch:
+                info.latents_npz = info.cond_latents_npz
+                info.latents = None
+                info.latents_flipped = None
+            
+            cache_batch_latents(vae, cache_to_disk, batch, self.dreambooth_dataset_delegate.subsets[0].flip_aug, False, False)
+
+            # Move results to cond_latents and restore original values
+            for i, info in enumerate(batch):
+                info.cond_latents = info.latents
+                info.cond_latents_flipped = info.latents_flipped
+                
+                info.absolute_path = orig_paths[i]
+                info.latents_npz = orig_npz_paths[i]
+                info.latents = orig_latents[i]
+                info.latents_flipped = orig_latents_flipped[i]
 
     def new_cache_latents(self, model: Any, accelerator: Accelerator):
-        return self.dreambooth_dataset_delegate.new_cache_latents(model, accelerator)
+        self.dreambooth_dataset_delegate.new_cache_latents(model, accelerator)
 
-    def new_cache_text_encoder_outputs(self, models: List[Any], is_main_process: bool):
-        return self.dreambooth_dataset_delegate.new_cache_text_encoder_outputs(models, is_main_process)
+        # cache conditioning images
+        if accelerator.is_main_process:
+            logger.info("caching conditioning latents with caching strategy.")
+        
+        caching_strategy = LatentsCachingStrategy.get_strategy()
+        image_infos = [info for info in self.dreambooth_dataset_delegate.image_data.values() if info.cond_img_path is not None]
+        if len(image_infos) == 0:
+            return
+
+        # sort by resolution
+        image_infos.sort(key=lambda info: info.bucket_reso[0] * info.bucket_reso[1])
+
+        num_processes = accelerator.num_processes
+        process_index = accelerator.process_index
+        
+        batch = []
+        for i, info in enumerate(tqdm(image_infos, desc="caching conditioning latents", disable=not accelerator.is_main_process)):
+            if caching_strategy.cache_to_disk:
+                # Determine path for conditioning latent
+                # To be consistent with Anima/FLUX/etc. we use the strategy to get the path
+                # But the strategy usually looks at info.absolute_path.
+                # So we temporarily swap it.
+                orig_path = info.absolute_path
+                info.absolute_path = info.cond_img_path
+                info.cond_latents_npz = caching_strategy.get_latents_npz_path(info.cond_img_path, info.image_size)
+                info.absolute_path = orig_path
+
+                if i % num_processes != process_index:
+                    continue
+                
+                if caching_strategy.is_disk_cached_latents_expected(info.bucket_reso, info.cond_latents_npz, self.dreambooth_dataset_delegate.subsets[0].flip_aug, False):
+                    continue
+            
+            batch.append(info)
+            if len(batch) >= caching_strategy.batch_size:
+                self._cache_conditioning_batch_new(model, batch, caching_strategy, self.dreambooth_dataset_delegate.subsets[0].flip_aug)
+                batch = []
+        
+        if len(batch) > 0:
+            self._cache_conditioning_batch_new(model, batch, caching_strategy, self.dreambooth_dataset_delegate.subsets[0].flip_aug)
+        
+        accelerator.wait_for_everyone()
+
+    def _cache_conditioning_batch_new(self, model, batch, caching_strategy, flip_aug):
+        # Temporarily swap paths and fields to reuse strategy
+        orig_paths = [info.absolute_path for info in batch]
+        orig_npz_paths = [info.latents_npz for info in batch]
+        orig_latents = [info.latents for info in batch]
+        orig_latents_flipped = [info.latents_flipped for info in batch]
+
+        for info in batch:
+            info.absolute_path = info.cond_img_path
+            info.latents_npz = info.cond_latents_npz
+            info.latents = None
+            info.latents_flipped = None
+        
+        caching_strategy.cache_batch_latents(model, batch, flip_aug, False, False)
+
+        for i, info in enumerate(batch):
+            info.cond_latents = info.latents
+            info.cond_latents_flipped = info.latents_flipped
+            
+            info.absolute_path = orig_paths[i]
+            info.latents_npz = orig_npz_paths[i]
+            info.latents = orig_latents[i]
+            info.latents_flipped = orig_latents_flipped[i]
+
+    def new_cache_text_encoder_outputs(self, models: List[Any], accelerator: Accelerator):
+        return self.dreambooth_dataset_delegate.new_cache_text_encoder_outputs(models, accelerator)
 
     def __len__(self):
         return self.dreambooth_dataset_delegate.__len__()
@@ -2587,6 +2736,25 @@ class ControlNetDataset(BaseDataset):
             original_size_hw = example["original_sizes_hw"][i]
             crop_top_left = example["crop_top_lefts"][i]
             flipped = example["flippeds"][i]
+
+            if image_info.cond_latents is not None:
+                cond_latents = image_info.cond_latents_flipped if flipped and image_info.cond_latents_flipped is not None else image_info.cond_latents
+                conditioning_images.append(cond_latents)
+                continue
+
+            # check disk cache
+            if image_info.cond_latents_npz is not None:
+                caching_strategy = LatentsCachingStrategy.get_strategy()
+                if caching_strategy is not None:
+                    latents, _, _, flipped_latents, _ = caching_strategy.load_latents_from_disk(image_info.cond_latents_npz, image_info.bucket_reso)
+                    image_info.cond_latents = torch.FloatTensor(latents)
+                    if flipped_latents is not None:
+                        image_info.cond_latents_flipped = torch.FloatTensor(flipped_latents)
+                    
+                    cond_latents = image_info.cond_latents_flipped if flipped and image_info.cond_latents_flipped is not None else image_info.cond_latents
+                    conditioning_images.append(cond_latents)
+                    continue
+
             cond_img = load_image(image_info.cond_img_path)
 
             if self.dreambooth_dataset_delegate.enable_bucket:
@@ -2630,7 +2798,13 @@ class ControlNetDataset(BaseDataset):
             cond_img = self.conditioning_image_transforms(cond_img)
             conditioning_images.append(cond_img)
 
-        example["conditioning_images"] = torch.stack(conditioning_images).to(memory_format=torch.contiguous_format).float()
+        if len(conditioning_images) > 0 and isinstance(conditioning_images[0], torch.Tensor) and conditioning_images[0].ndim == 4: # [1, C, H, W]
+             # latents
+             example["conditioning_images"] = torch.cat(conditioning_images).to(memory_format=torch.contiguous_format).float()
+        elif len(conditioning_images) > 0:
+             example["conditioning_images"] = torch.stack(conditioning_images).to(memory_format=torch.contiguous_format).float()
+        else:
+             example["conditioning_images"] = None
 
         return example
 
