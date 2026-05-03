@@ -1,5 +1,7 @@
 # Anima 条件训练（Conditioning Training）指南
 
+> 如果你的训练目的不在意图片的细节一致性，使用 [ControlNet-LLLite](https://github.com/kohya-ss/sd-scripts/blob/feat-anima-lllite/docs/anima_train_control_net_lllite.md) 可能更合适。
+
 本教程将介绍如何准备数据集并配置参数，以开启 Anima 模型的条件训练功能。
 
 ## 1. 训练集准备

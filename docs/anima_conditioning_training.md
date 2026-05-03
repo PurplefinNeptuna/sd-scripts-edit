@@ -1,5 +1,7 @@
 # Anima Conditioning Training Guide
 
+> If your training goal does not require strict consistency in image details, using [ControlNet-LLLite](https://github.com/kohya-ss/sd-scripts/blob/feat-anima-lllite/docs/anima_train_control_net_lllite.md) might be more appropriate.
+
 This guide explains how to prepare your dataset and configure parameters to enable the conditioning training feature in Anima models.
 
 ## 1. Dataset Preparation
