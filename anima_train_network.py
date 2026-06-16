@@ -39,6 +39,9 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         super().__init__()
         self.sample_prompts_te_outputs = None
 
+    def get_dataset_sanitizer_args(self, args):
+        return True, True, args.conditioning or args.masked_loss, True
+
     def assert_extra_args(
         self,
         args,
@@ -316,8 +319,20 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         w_latent = latents.shape[-1]
         padding_mask = torch.zeros(bs, 1, h_latent, w_latent, dtype=weight_dtype, device=accelerator.device)
 
+        # [NEW] Make conditioning latents available in the batch
+        conditioning_latents = batch.get("conditioning_images", None)
+        if conditioning_latents is not None:
+             conditioning_latents = conditioning_latents.to(accelerator.device, dtype=weight_dtype)
+             if conditioning_latents.ndim == 4:
+                 conditioning_latents = conditioning_latents.unsqueeze(2) # [B, C, H, W] -> [B, C, 1, H, W]
+             # Note: conditioning_latents is now ready for use in anima(...) if needed.
+
         # Call model
-        noisy_model_input = noisy_model_input.unsqueeze(2)  # 4D to 5D, [B, C, H, W] -> [B, C, 1, H, W]
+        noisy_model_input = noisy_model_input.unsqueeze(2)  # 4D to 5D, [B, C, 1, H, W]
+        if conditioning_latents is not None:
+             # Temporal concatenation along dim=2 as per user's request
+             noisy_model_input = torch.cat([noisy_model_input, conditioning_latents], dim=2)
+
         with torch.set_grad_enabled(is_train), accelerator.autocast():
             model_pred = anima(
                 noisy_model_input,
@@ -328,6 +343,11 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                 target_attention_mask=t5_attn_mask,
                 source_attention_mask=attn_mask,
             )
+
+        # Crop model output back to original target temporal dimension (which is 1)
+        if model_pred.shape[2] > 1:
+            model_pred = model_pred[:, :, :1, :, :]
+
         model_pred = model_pred.squeeze(2)  # 5D to 4D, [B, C, 1, H, W] -> [B, C, H, W]
 
         # Rectified flow target: noise - latents

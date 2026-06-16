@@ -62,11 +62,15 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+torch.set_float32_matmul_precision("high")
 
 class NetworkTrainer:
     def __init__(self):
         self.vae_scale_factor = 0.18215
         self.is_sdxl = False
+
+    def get_dataset_sanitizer_args(self, args):
+        return True, True, args.masked_loss, True
 
     # TODO 他のスクリプトと共通化する
     def generate_step_logs(

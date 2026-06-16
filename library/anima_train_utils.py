@@ -100,6 +100,11 @@ def add_anima_training_arguments(parser: argparse.ArgumentParser):
         help="Timestep distribution shift for rectified flow training (default: 1.0)",
     )
     parser.add_argument(
+        "--conditioning",
+        action="store_true",
+        help="Enable conditioning training (e.g. for image editing or ControlNet) / 条件付き学習を有効にする（画像編集やControlNetなど）",
+    )
+    parser.add_argument(
         "--timestep_sampling",
         type=str,
         default="sigmoid",
@@ -432,6 +437,7 @@ def do_sample(
     guidance_scale: float = 1.0,
     flow_shift: float = 3.0,
     neg_crossattn_emb: Optional[torch.Tensor] = None,
+    control_latents: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Generate a sample using Euler discrete sampling for rectified flow.
 
@@ -446,6 +452,7 @@ def do_sample(
         guidance_scale: CFG scale (1.0 = no guidance)
         flow_shift: Flow shift parameter for rectified flow
         neg_crossattn_emb: Negative cross-attention embeddings for CFG
+        control_latents: Optional latents for conditioning (ControlNet style)
 
     Returns:
         Denoised latents
@@ -482,15 +489,43 @@ def do_sample(
 
         if use_cfg:
             # CFG: two separate passes to reduce memory usage
-            pos_out = dit(x, t, crossattn_emb, padding_mask=padding_mask)
+            # Concatenate control_latents if present
+            if control_latents is not None:
+                # noisy_input: (B, C, T+1, H, W)
+                noisy_input = torch.cat([x, control_latents], dim=2)
+                pos_out = dit(noisy_input, t, crossattn_emb, padding_mask=padding_mask)
+            else:
+                pos_out = dit(x, t, crossattn_emb, padding_mask=padding_mask)
+            
             pos_out = pos_out.float()
-            neg_out = dit(x, t, neg_crossattn_emb, padding_mask=padding_mask)
+            
+            # Crop output back to x's temporal dimension (frame 1) if it was concatenated
+            if control_latents is not None and pos_out.shape[2] != x.shape[2]:
+                pos_out = pos_out[:, :, :x.shape[2], :, :]
+
+            if control_latents is not None:
+                noisy_input = torch.cat([x, control_latents], dim=2)
+                neg_out = dit(noisy_input, t, neg_crossattn_emb, padding_mask=padding_mask)
+            else:
+                neg_out = dit(x, t, neg_crossattn_emb, padding_mask=padding_mask)
+                
             neg_out = neg_out.float()
+
+            if control_latents is not None and neg_out.shape[2] != x.shape[2]:
+                neg_out = neg_out[:, :, :x.shape[2], :, :]
 
             model_output = neg_out + guidance_scale * (pos_out - neg_out)
         else:
-            model_output = dit(x, t, crossattn_emb, padding_mask=padding_mask)
+            if control_latents is not None:
+                noisy_input = torch.cat([x, control_latents], dim=2)
+                model_output = dit(noisy_input, t, crossattn_emb, padding_mask=padding_mask)
+            else:
+                model_output = dit(x, t, crossattn_emb, padding_mask=padding_mask)
+            
             model_output = model_output.float()
+
+            if control_latents is not None and model_output.shape[2] != x.shape[2]:
+                model_output = model_output[:, :, :x.shape[2], :, :]
 
         # Euler step: x_{t-1} = x_t - (sigma_t - sigma_{t-1}) * model_output
         dt = sigmas[i + 1] - sigma
@@ -721,10 +756,57 @@ def _sample_image_inference(
             else:
                 neg_crossattn_emb = neg_pe
 
+    # Encode conditioning image if present
+    control_latents = None
+    controlnet_image = prompt_dict.get("controlnet_image")
+    if controlnet_image is not None and os.path.isfile(controlnet_image):
+        logger.info(f"  loading controlnet image: {controlnet_image}")
+        try:
+            ctrl_img = Image.open(controlnet_image).convert("RGB")
+            # Resize to match target resolution
+            if ctrl_img.size != (width, height):
+                logger.info(f"    resizing controlnet image from {ctrl_img.size} to {(width, height)}")
+                ctrl_img = ctrl_img.resize((width, height), Image.Resampling.LANCZOS)
+            
+            # Prepare tensor: [0, 255] -> [0, 1] -> [-1, 1]
+            ctrl_img_np = np.array(ctrl_img)
+            ctrl_img_tensor = torch.from_numpy(ctrl_img_np).permute(2, 0, 1).float() / 255.0
+            ctrl_img_tensor = (ctrl_img_tensor * 2.0 - 1.0).clamp(-1.0, 1.0)
+            
+            # Encode to latents: move VAE to device and use autocast
+            org_vae_device = vae.device
+            vae.to(accelerator.device)
+            ctrl_img_tensor = ctrl_img_tensor.unsqueeze(0).to(accelerator.device, dtype=vae.dtype)
+            
+            with torch.no_grad(), accelerator.autocast():
+                # encode_pixels_to_latents handles unsqueeze(2) if 4D
+                control_latents = vae.encode_pixels_to_latents(ctrl_img_tensor)
+            
+            vae.to(org_vae_device)
+                
+            if control_latents.ndim == 4:
+                control_latents = control_latents.unsqueeze(2) # (B, C, 1, H, W)
+                
+            logger.info(f"    control_latents shape: {control_latents.shape}")
+        except Exception as e:
+            logger.error(f"  Error loading/encoding controlnet image: {e}")
+            control_latents = None
+
     # Generate sample
     clean_memory_on_device(accelerator.device)
     latents = do_sample(
-        height, width, seed, dit, crossattn_emb, sample_steps, dit.dtype, accelerator.device, scale, flow_shift, neg_crossattn_emb
+        height,
+        width,
+        seed,
+        dit,
+        crossattn_emb,
+        sample_steps,
+        dit.dtype,
+        accelerator.device,
+        scale,
+        flow_shift,
+        neg_crossattn_emb,
+        control_latents=control_latents,
     )
 
     # Decode latents
