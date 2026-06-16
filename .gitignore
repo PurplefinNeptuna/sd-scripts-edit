@@ -13,3 +13,7 @@ GEMINI.md
 MagicMock
 .codex-tmp
 references
+datasets
+averaged
+LoraEasyCustomOptimizer
+output*

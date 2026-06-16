@@ -52,6 +52,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+torch.set_float32_matmul_precision("high")
 
 class NetworkTrainer:
     def __init__(self):
